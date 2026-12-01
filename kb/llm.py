@@ -117,7 +117,7 @@ def _load_cache() -> dict[str, dict]:
     if _cache is None:
         _cache = {}
         if _CACHE_FILE.exists():
-            for line in _CACHE_FILE.read_text().splitlines():
+            for line in _CACHE_FILE.read_text(encoding="utf-8").splitlines():
                 try:
                     row = json.loads(line)
                     _cache[row["key"]] = row
@@ -171,11 +171,21 @@ def _bedrock(model: str, system: str, prompt: str, max_tokens: int) -> tuple[str
 def _openai(model: str, system: str, prompt: str, max_tokens: int) -> tuple[str, int, int]:
     from openai import OpenAI
 
-    client = OpenAI(base_url=os.getenv("OPENAI_BASE_URL") or None)
+    client = OpenAI(base_url=os.getenv("OPENAI_BASE_URL") or None, timeout=60.0)
+    is_qwen = "qwen" in model.lower()
+    eff = os.getenv("OPENAI_REASONING_EFFORT")
+    if is_qwen:
+        eff = "none"
+    extra = {"reasoning_effort": eff} if eff else {}
+    toks = max_tokens if eff == "none" else max(max_tokens, THINKING_FLOOR)
+    cap = int(os.getenv("OPENAI_MAX_TOKENS_CAP", "0"))
+    if cap > 0 and is_qwen:
+        toks = min(toks, cap)
     resp = client.chat.completions.create(
-        # Newer OpenAI models take max_completion_tokens and reject a custom temperature.
-        model=model, max_completion_tokens=max_tokens,
-        messages=[{"role": "system", "content": system}, {"role": "user", "content": prompt}])
+        # Newer OpenAI / reasoning models take max_completion_tokens and count reasoning tokens against it.
+        model=model, max_completion_tokens=toks,
+        messages=[{"role": "system", "content": system}, {"role": "user", "content": prompt}],
+        **extra)
     u = resp.usage
     return resp.choices[0].message.content or "", u.prompt_tokens, u.completion_tokens
 
@@ -248,15 +258,16 @@ def chat(prompt: str, system: str = "You are a helpful assistant.", tier: str = 
 
     fn = _PROVIDERS[provider]
     t0 = time.time()
-    for attempt in range(4):
+    for attempt in range(6):
         try:
             text, tin, tout = fn(model, system, prompt, max_tokens)
             break
         except Exception as exc:  # retry transient errors with backoff
-            if attempt == 3 or provider == "stub":
+            if attempt == 5 or provider == "stub":
                 raise
-            wait = 2 ** attempt * 3
-            print(f"  [llm] {type(exc).__name__}: {str(exc)[:120]} -> retry in {wait}s")
+            m = re.search(r"try again in\s+(\d+(?:\.\d+)?)s", str(exc), re.I)
+            wait = float(m.group(1)) + 0.5 if m else min(45, 2 ** attempt * 3)
+            print(f"  [llm] {type(exc).__name__}: {str(exc)[:120]} -> retry in {wait:.1f}s")
             time.sleep(wait)
     sec = time.time() - t0
     u.seconds += sec
@@ -269,9 +280,54 @@ def chat(prompt: str, system: str = "You are a helpful assistant.", tier: str = 
         row = {"key": key, "text": text, "in": tin, "out": tout, "sec": round(sec, 2)}
         with _lock:
             cache[key] = row
-            with _CACHE_FILE.open("a") as f:
+            with _CACHE_FILE.open("a", encoding="utf-8") as f:
                 f.write(json.dumps(row, ensure_ascii=False) + "\n")
     return text
+
+
+def _repair_json(s: str) -> str:
+    """Close unclosed JSON brackets/braces (common with small/reasoning models) and fix invalid escapes."""
+    out: list[str] = []
+    stack: list[str] = []
+    in_str = esc = False
+    valid_esc = set('"\\/bfnrtu')
+    for i, ch in enumerate(s):
+        if esc:
+            if ch not in valid_esc:
+                out.append("\\")
+            out.append(ch)
+            esc = False
+            continue
+        if ch == "\\" and in_str:
+            out.append(ch)
+            esc = True
+            continue
+        if ch == '"':
+            out.append(ch)
+            in_str = not in_str
+            continue
+        if in_str:
+            out.append(ch)
+            continue
+        if ch == "{":
+            stack.append("}")
+            out.append(ch)
+        elif ch == "[":
+            stack.append("]")
+            out.append(ch)
+        elif ch in "}]":
+            while stack and stack[-1] != ch:
+                out.append(stack.pop())
+            if stack and stack[-1] == ch:
+                stack.pop()
+            out.append(ch)
+        else:
+            out.append(ch)
+    if in_str:
+        out.append('"')
+    while stack:
+        out.append(stack.pop())
+    return "".join(out)
 
 
 def parse_json(text: str, default=None):
@@ -284,8 +340,10 @@ def parse_json(text: str, default=None):
     closer = "]" if text[start] == "[" else "}"
     end = text.rfind(closer)
     if end > start:
-        try:
-            return json.loads(text[start:end + 1])
-        except json.JSONDecodeError:
-            pass
+        candidate = text[start:end + 1]
+        for attempt in (candidate, _repair_json(candidate)):
+            try:
+                return json.loads(attempt)
+            except json.JSONDecodeError:
+                pass
     return default
